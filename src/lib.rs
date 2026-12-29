@@ -1390,32 +1390,60 @@ pub fn render_disc_g2t16(buf: &mut [u64], w: usize, cx: f32, cy: f32, r: f32, p:
     disc_into(buf, w, cx, cy, r, p, look, pack_g2t16);
 }
 
+/// The plain disc's geometry, worked out once a render: what `disc_into` samples on the CPU and the disc's GPU kernels (tapuwae::gpu) record, the one shading for both.
+struct Disc<'a> {
+    v: View,
+    look: &'a Look,
+    r: f32,
+    rad: f32,
+}
+
+impl<'a> Disc<'a> {
+    fn new(p: &Params, look: &'a Look, r: f32) -> Self {
+        Disc { v: mirrored(p.view(), look), look, r, rad: p.radius as f32 }
+    }
+
+    /// The disc's colour (display gamma) at disc point q (in units of r, |q| < 1), one sample or four (`Lane`): spherized, shaded, tapered to black at the rim by the look's vignette.
+    #[inline]
+    fn colour<L: Lane>(&self, q: (L, L)) -> [L; 3] {
+        let (v, one) = (&self.v, L::splat(1.));
+        let (qx, qy) = q;
+        let q2 = qx * qx + qy * qy;
+        // The rounded root, as the button's ball takes it: the plane point starts a chaotic orbit, where an ulp moves the whole escape.
+        let g = L::splat(self.rad) / (one - q2).sqrt_rounded();
+        let (a, b) = (qx * g, qy * g);
+        let (x, y) = (a * v.rot.0 + v.centre.0 - b * v.rot.1, a * v.rot.1 + v.centre.1 + b * v.rot.0);
+        // Plane units per pixel: the map's area scale, √(radial · tangential stretch) = R/(1 − |p|²) per disc unit.
+        let k = L::splat(self.rad) / ((one - q2) * self.r);
+        // |p|^k as (|p|²)^(k/2): k is even in every use, so it stays a whole power.
+        let taper = (one - q2.powi(self.look.vignette / 2)).sqrt_rounded();
+        // The engraving's hairline: 2⁻⁷ of the disc's radius.
+        shade(x, y, v, k, self.look, (qx, qy, (one - q2).sqrt_rounded()), L::splat(self.r * (1. / (1 << 7) as f32)), (one, L::splat(0.))).0.map(|c| c * taper)
+    }
+
+    /// One sample at (dx, dy) pixels from the centre, of any lane type (a GPU invocation is one sample: tapuwae::gpu): its colour and whether the disc covers it (1 inside the rim, 0 at and past it, where the taper has reached black).
+    /// A sample at or past the rim is shaded at the centre and dropped by the select, as the CPU's lanes give such a sample another's point: the warp is infinite at the rim and has no value past it.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    fn sample<L: Lane>(&self, dx: L, dy: L) -> ([L; 3], L) {
+        let (zero, one) = (L::splat(0.), L::splat(1.));
+        let (qx, qy) = (dx / self.r, dy / self.r);
+        let inside = (qx * qx + qy * qy).lt(one);
+        let c = self.colour((L::select(inside, qx, zero), L::select(inside, qy, zero)));
+        (c.map(|c| L::select(inside, c, zero)), L::select(inside, one, zero))
+    }
+}
+
 /// The disc renderers, written once over the pixel they write: `pack` turns a pixel's colour and coverage into it (0 is empty in both).
 #[allow(clippy::too_many_arguments)]
 fn disc_into<T: Copy + Send + From<u8>>(buf: &mut [T], w: usize, cx: f32, cy: f32, r: f32, p: &Params, look: &Look, pack: fn([f32; 3], f32) -> T) -> Vec<u64> {
     if look.button {
         return render_button(buf, w, cx, cy, r, p, look, pack);
     }
-    let v = mirrored(p.view(), look);
-    // The engraving's hairline: 2⁻⁷ of the disc's radius.
-    let hair = r * (1. / (1 << 7) as f32);
-    let rad = p.radius as f32;
+    let disc = Disc::new(p, look, r);
     let (r_in, r_out) = ((r - 0.5).max(0.), r + 0.5);
     let (r_in2, r_out2) = (r_in * r_in, r_out * r_out);
     // Four samples at disc points q (in units of r, every |q| < 1), one in each lane: their colours (display gamma), already tapered.
-    let sample4 = |qx: F4, qy: F4| -> [F4; 3] {
-        let one = F4::splat(1.);
-        let q2 = qx * qx + qy * qy;
-        // The rounded root, as the button's ball takes it: the plane point starts a chaotic orbit, where an ulp moves the whole escape.
-        let g = F4::splat(rad) / (one - q2).sqrt_rounded();
-        let (a, b) = (qx * g, qy * g);
-        let (x, y) = (a * v.rot.0 + v.centre.0 - b * v.rot.1, a * v.rot.1 + v.centre.1 + b * v.rot.0);
-        // Plane units per pixel: the map's area scale, √(radial · tangential stretch) = R/(1 − |p|²) per disc unit.
-        let k = F4::splat(rad) / ((one - q2) * r);
-        // |p|^k as (|p|²)^(k/2): k is even in every use, so it stays a whole power.
-        let taper = (one - q2.powi(look.vignette / 2)).sqrt_rounded();
-        shade(x, y, &v, k, look, (qx, qy, (one - q2).sqrt_rounded()), F4::splat(hair), (one, F4::splat(0.))).0.map(|c| c * taper)
-    };
+    let sample4 = |qx: F4, qy: F4| -> [F4; 3] { disc.colour((qx, qy)) };
     let hists = rows!(buf, w)
         .map(|(py, row)| {
             let mut hist = vec![0u64; MAX_SAMPLES + 1];
