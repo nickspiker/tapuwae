@@ -290,6 +290,90 @@ pub fn disc_fine_kernel(r: f32, p: &Params, look: &Look, m: u32) -> Compiled {
     ssa::compile()
 }
 
+/// The plain disc as a deck item's square (ferros docs/PUCK-LAYERS.md "An item": the display samples the square where it lies and makes the circle's edge itself): a disc `d` pixels across filling a square `d` a side, its rows `row` pixels apart (ferros_puck `row(d)`: the pixels past `d` in a row are nobody's), every pixel opaque, fluor's `G2t16` as `pack_g2t16` writes it.
+/// The staged pixels' indices (py · row + px) to `f`: every pixel of the square whose centre lies within the radius and two pixels of the centre, which holds every texel a sampler at the circle's edge reaches. The caller fills the square with opaque black first (all ones), which is what the disc has tapered to at its rim.
+/// Padded to whole workgroups of 16 with the first staged pixel again, which those invocations draw a second time to the same word.
+pub fn disc_square_stage(d: u32, row: u32, mut f: impl FnMut(u32)) {
+    let c = d as f32 * 0.5;
+    let reach = (c + 2.) * (c + 2.);
+    let (mut n, mut first) = (0usize, None);
+    for py in 0..d {
+        for px in 0..d {
+            let (dx, dy) = (px as f32 + 0.5 - c, py as f32 + 0.5 - c);
+            if dx * dx + dy * dy < reach {
+                first.get_or_insert(py * row + px);
+                f(py * row + px);
+                n += 1;
+            }
+        }
+    }
+    if let Some(i) = first {
+        for _ in n..n.next_multiple_of(16) {
+            f(i);
+        }
+    }
+}
+
+/// A gamma 2 colour as the two words of an opaque `G2t16` pixel (`pack_g2t16` at α = 1): [B | G << 16][R | α << 16], each channel's darkness 2¹⁶ − 1 less its `g2t` code tanh(c) · 2¹⁶, α 2¹⁶ − 1.
+/// tanh(c) as 1 − 2 / (e^2c + 1), the exponent by the lane's 2ˣ.
+/// PROOF a darkness stays in its 16 bits: the code is the truncation of tanh(c) · 2¹⁶, and a disc's colour is at most 2 (`pack_g2t16`'s own bound), where it is 63 188; at c = 0 the quotient is 1 and the code 0.
+fn square_words(rgb: [F; 3]) -> (U, U) {
+    let dark = |c: F| {
+        let e = (c * (2. * core::f32::consts::LOG2_E)).exp2_lane();
+        let t = F::splat(1.) - F::splat(2.) / (e + 1.);
+        U::splat(0xFFFF) - (t * (1u32 << 16) as f32).to_u32()
+    };
+    (dark(rgb[2]) | dark(rgb[1]) << 16, dark(rgb[0]) | U::splat(0xFFFF) << 16)
+}
+
+/// Staged pixel g's index in the square and its place in it (column, row), as floats: exact below 2²⁴, and (i + ½) / row is never a whole number, so its floor is the row.
+fn square_pixel(row: u32) -> (U, F, F) {
+    let idx = ssa::load(1, ssa::gid(), 2, 0);
+    let fi = F::from_u32(idx);
+    let py = ((fi + 0.5) / row as f32).floor();
+    (idx, fi - py * row as f32, py)
+}
+
+/// The square's quick pass: invocation g draws staged pixel g (`disc_square_stage`), one sample at the pixel's centre, black past the rim. Uniforms: 0 the square, 1 the stage. Run it with (staged count / 16) workgroups of 16.
+pub fn disc_square_quick_kernel(d: u32, row: u32, p: &Params, look: &Look) -> Compiled {
+    let disc = Disc::new(p, look, d as f32 * 0.5);
+    let c = d as f32 * 0.5;
+    ssa::begin();
+    ssa::reserve(2);
+    let (idx, px, py) = square_pixel(row);
+    let (rgb, _) = disc.sample(px + 0.5 - c, py + 0.5 - c);
+    let (lo, hi) = square_words(rgb);
+    ssa::store_at(0, idx, 3, 0, lo);
+    ssa::store_at(0, idx, 3, 4, hi);
+    ssa::compile()
+}
+
+/// Pass `m` (0 to 15) of the square's 4 × 4 pass: invocation g takes staged pixel g's m-th stratified, jittered sample, adds its colour's square to that pixel's sums (linear light; pass 0 starts them), and writes the pixel as the mean so far, so the square sharpens pass by pass. A sample past the rim is black, as the taper is at it.
+/// Uniforms: 0 the square, 1 the stage, 2 the sums (four f32 a staged pixel: R, G, B, and one unused). Run it with (staged count / 16) workgroups of 16.
+pub fn disc_square_fine_kernel(d: u32, row: u32, p: &Params, look: &Look, m: u32) -> Compiled {
+    let disc = Disc::new(p, look, d as f32 * 0.5);
+    let c = d as f32 * 0.5;
+    let (k, kf) = (4u32, 4f32);
+    ssa::begin();
+    ssa::reserve(3);
+    let g = ssa::gid();
+    let (idx, px, py) = square_pixel(row);
+    let (jx, jy) = crate::jitter::<F>(px.to_u32(), py.to_u32(), U::splat(m));
+    let (sx, sy) = ((F::splat((m % k) as f32) + jx) / kf, (F::splat((m / k) as f32) + jy) / kf);
+    let (rgb, _) = disc.sample(px + sx - c, py + sy - c);
+    let mut sum = if m == 0 { [F::splat(0.); 3] } else { [0i16, 4, 8].map(|o| F::from_bits(ssa::load(2, g, 4, o))) };
+    for i in 0..3 {
+        sum[i] = sum[i] + rgb[i] * rgb[i];
+    }
+    for (i, o) in [0i16, 4, 8].iter().enumerate() {
+        ssa::store_at(2, g, 4, *o, sum[i].to_bits());
+    }
+    let (lo, hi) = square_words([0, 1, 2].map(|i| (sum[i] / (m + 1) as f32).sqrt_rounded()));
+    ssa::store_at(0, idx, 3, 0, lo);
+    ssa::store_at(0, idx, 3, 4, hi);
+    ssa::compile()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +419,26 @@ mod tests {
                 println!("DISC_FINE {name} pass {m}: {} words, 64 registers {}, peak {}, {} constant slots", k.words.len(), k.regs64, k.peak, k.consts.len());
                 assert!(!k.words.is_empty());
             }
+        }
+    }
+    /// The square's passes (a deck item's) record and compile, and its stage is whole workgroups naming only pixels of the square.
+    #[test]
+    fn the_square_passes_compile() {
+        let _turn = RECORDING.lock().unwrap();
+        let salt = *blake3::hash(b"square").as_bytes();
+        let p = Params::new(&salt, "");
+        let look = Look { vignette: 2, material: crate::Pick::Device, engrave: crate::Pick::Device, mirror: crate::Pick::Device, style: crate::Pick::Force(1), ..Look::default() };
+        let (d, row) = (250u32, 256u32);
+        let mut stage = Vec::new();
+        disc_square_stage(d, row, |i| stage.push(i));
+        assert!(stage.len() % 16 == 0 && stage.iter().all(|&i| i % row < d && i / row < d));
+        let k = disc_square_quick_kernel(d, row, &p, &look);
+        println!("SQUARE_QUICK: {} words, 64 registers {}, peak {}, {} constant slots, {} staged", k.words.len(), k.regs64, k.peak, k.consts.len(), stage.len());
+        assert!(!k.words.is_empty());
+        for m in [0, 15] {
+            let k = disc_square_fine_kernel(d, row, &p, &look, m);
+            println!("SQUARE_FINE pass {m}: {} words, 64 registers {}, peak {}, {} constant slots", k.words.len(), k.regs64, k.peak, k.consts.len());
+            assert!(!k.words.is_empty());
         }
     }
 }
